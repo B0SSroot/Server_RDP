@@ -1,112 +1,95 @@
-name: Browser Desktop
+name: Kali Terminal
 
 on:
   workflow_dispatch:
 
-env:
-  DEBIAN_FRONTEND: noninteractive
-
 jobs:
-  desktop:
+  kali:
     runs-on: ubuntu-latest
     timeout-minutes: 350
     steps:
       - name: Check secret
-        timeout-minutes: 1
         env:
-          VNC_PASSWORD: ${{ secrets.VNC_PASSWORD }}
+          TERMINAL_PASSWORD: ${{ secrets.TERMINAL_PASSWORD }}
         run: |
-          if [ -z "$VNC_PASSWORD" ]; then
-            echo "ERROR: VNC_PASSWORD secret is missing. Add it in Settings > Secrets and variables > Actions."
+          if [ "${#TERMINAL_PASSWORD}" -lt 12 ]; then
+            echo "TERMINAL_PASSWORD missing or shorter than 12 chars. Add it in Settings > Secrets and variables > Actions."
             exit 1
           fi
-          len=$(printf '%s' "$VNC_PASSWORD" | wc -c)
-          if [ "$len" -ne 8 ]; then
-            echo "ERROR: VNC_PASSWORD must be exactly 8 characters (it is $len)."
-            exit 1
-          fi
-          echo "Secret OK: 8 characters."
-
-      - name: Pull Kali Linux image
-        timeout-minutes: 15
-        run: docker pull kalilinux/kali-rolling
+          echo "Secret OK"
 
       - name: Start Kali container
-        timeout-minutes: 2
+        timeout-minutes: 20
         env:
-          VNC_PASSWORD: ${{ secrets.VNC_PASSWORD }}
+          TERMINAL_PASSWORD: ${{ secrets.TERMINAL_PASSWORD }}
         run: |
-          docker run -d --name kali --shm-size=1g \
-            -p 127.0.0.1:6080:6080 \
-            -e VNC_PASSWORD="$VNC_PASSWORD" \
-            kalilinux/kali-rolling sleep infinity
-          docker exec kali bash -c "head -2 /etc/os-release"
-
-      - name: Install desktop and VNC inside Kali
-        timeout-minutes: 30
-        run: |
-          docker exec kali bash -c "apt-get update -qq"
-          docker exec kali bash -c "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq xfce4 xfce4-terminal dbus-x11 tigervnc-standalone-server tigervnc-common tigervnc-tools novnc websockify firefox-esr 2>&1 | tail -5"
-          echo "Install step finished."
-
-      - name: Configure VNC password
-        timeout-minutes: 2
-        run: |
-          docker exec kali bash -c 'mkdir -p /root/.config/tigervnc && echo "$VNC_PASSWORD" | vncpasswd -f > /root/.config/tigervnc/passwd && chmod 600 /root/.config/tigervnc/passwd && printf "%s\n" "#!/bin/sh" "unset SESSION_MANAGER" "unset DBUS_SESSION_BUS_ADDRESS" "exec startxfce4" > /root/.config/tigervnc/xstartup && chmod +x /root/.config/tigervnc/xstartup'
-          echo "VNC password configured (value never printed)."
-
-      - name: Start VNC server
-        timeout-minutes: 3
-        run: |
-          docker exec -d kali bash -c "vncserver :1 -geometry 1366x768 -depth 24 -localhost yes > /root/vnc.log 2>&1"
-          sleep 5
-          docker exec kali bash -c "(echo > /dev/tcp/127.0.0.1/5901) 2>/dev/null || (cat /root/vnc.log; exit 1)"
-          echo "VNC server listening on localhost:5901."
-
-      - name: Start noVNC web client
-        timeout-minutes: 3
-        run: |
-          docker exec -d kali bash -c "websockify --web /usr/share/novnc 6080 localhost:5901 > /root/websockify.log 2>&1"
+          docker pull kalilinux/kali-rolling
+          docker run -d --name kali -p 127.0.0.1:7681:7681 kalilinux/kali-rolling sleep infinity
+          docker exec kali bash -c 'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nano curl git python3 procps ca-certificates'
+          # ttyd: try apt, else download the official release binary
+          docker exec kali bash -c 'DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ttyd || (curl -fsSL -o /usr/local/bin/ttyd https://github.com/tsl0922/ttyd/releases/latest/download/ttyd.x86_64 && chmod +x /usr/local/bin/ttyd)'
+          docker exec kali bash -c 'command -v ttyd'
+          # credentials go in through stdin, never on a command line
+          printf '%s' "admin:${TERMINAL_PASSWORD}" | docker exec -i kali bash -c 'umask 077; cat > /root/.cred'
+          docker exec kali bash -c 'cat > /usr/local/bin/start-ttyd.sh <<"EOS"
+          #!/bin/bash
+          exec ttyd -W -p 7681 -i 0.0.0.0 -c "$(cat /root/.cred)" bash
+          EOS
+          chmod +x /usr/local/bin/start-ttyd.sh'
+          docker exec -d kali /usr/local/bin/start-ttyd.sh
           sleep 3
-          curl -sf -o /dev/null http://127.0.0.1:6080/vnc.html || (docker exec kali cat /root/websockify.log; exit 1)
-          echo "noVNC page reachable on 127.0.0.1:6080."
+          docker exec kali pgrep -x ttyd
 
       - name: Install cloudflared
         timeout-minutes: 5
         run: |
-          curl -sSL -o cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+          curl -fsSL -o cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
           chmod +x cloudflared
-          ./cloudflared --version
+          sudo mv cloudflared /usr/local/bin/
+          cloudflared --version
 
       - name: Start tunnel
-        timeout-minutes: 4
+        timeout-minutes: 3
         run: |
-          ./cloudflared tunnel --url http://127.0.0.1:6080 --no-autoupdate > tunnel.log 2>&1 &
-          url=""
+          nohup cloudflared tunnel --no-autoupdate --url http://127.0.0.1:7681 > /tmp/cf.log 2>&1 &
           for i in $(seq 1 40); do
-            url=$(grep -o "https://[a-z0-9-]*\.trycloudflare\.com" tunnel.log | head -1)
-            [ -n "$url" ] && break
-            sleep 3
+            URL=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' /tmp/cf.log | head -1 || true)
+            [ -n "$URL" ] && break
+            sleep 2
           done
-          if [ -z "$url" ]; then
-            echo "ERROR: tunnel did not start. Log tail:"
-            tail -30 tunnel.log
-            exit 1
-          fi
+          if [ -z "$URL" ]; then echo "Tunnel failed:"; tail -20 /tmp/cf.log; exit 1; fi
           echo "=========================================="
-          echo "  OPEN THIS LINK IN YOUR BROWSER:"
-          echo "  $url/vnc.html?autoconnect=true&resize=scale"
-          echo "  Password: the 8-character secret you created"
+          echo "TERMINAL LINK: $URL"
+          echo "User: admin   Password: your TERMINAL_PASSWORD secret"
           echo "=========================================="
 
-      - name: Keep machine alive
+      - name: Keep alive and watchdog
         timeout-minutes: 330
         run: |
-          for i in $(seq 1 320); do
-            sleep 60
-            if ! docker exec kali true 2>/dev/null; then
-              echo "Container stopped unexpectedly."
-              exit 1
+          LAST=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' /tmp/cf.log | head -1)
+          while true; do
+            sleep 10
+            if ! docker ps -q -f name=kali | grep -q .; then
+              echo "Container died, stopping."; exit 1
             fi
-            echo "Still running: $i minutes elapsed."
+            if ! docker exec kali pgrep -x ttyd >/dev/null 2>&1; then
+              echo "ttyd died, restarting"
+              docker exec -d kali /usr/local/bin/start-ttyd.sh
+            fi
+            if ! pgrep -x cloudflared >/dev/null; then
+              echo "cloudflared died, restarting (new URL)"
+              : > /tmp/cf.log
+              nohup cloudflared tunnel --no-autoupdate --url http://127.0.0.1:7681 > /tmp/cf.log 2>&1 &
+              for i in $(seq 1 40); do
+                URL=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' /tmp/cf.log | head -1 || true)
+                [ -n "$URL" ] && break
+                sleep 2
+              done
+              if [ -n "$URL" ] && [ "$URL" != "$LAST" ]; then
+                LAST="$URL"
+                echo "=========================================="
+                echo "NEW TERMINAL LINK: $URL"
+                echo "=========================================="
+              fi
+            fi
           done
