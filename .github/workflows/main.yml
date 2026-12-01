@@ -52,7 +52,7 @@ jobs:
       - name: Configure VNC password
         timeout-minutes: 2
         run: |
-          docker exec kali bash -c 'mkdir -p /root/.vnc && echo "$VNC_PASSWORD" | vncpasswd -f > /root/.vnc/passwd && chmod 600 /root/.vnc/passwd && printf "%s\n" "#!/bin/sh" "unset SESSION_MANAGER" "unset DBUS_SESSION_BUS_ADDRESS" "exec startxfce4" > /root/.vnc/xstartup && chmod +x /root/.vnc/xstartup'
+          docker exec kali bash -c 'mkdir -p /root/.config/tigervnc && echo "$VNC_PASSWORD" | vncpasswd -f > /root/.config/tigervnc/passwd && chmod 600 /root/.config/tigervnc/passwd && printf "%s\n" "#!/bin/sh" "unset SESSION_MANAGER" "unset DBUS_SESSION_BUS_ADDRESS" "exec startxfce4" > /root/.config/tigervnc/xstartup && chmod +x /root/.config/tigervnc/xstartup'
           echo "VNC password configured (value never printed)."
 
       - name: Start VNC server
@@ -60,7 +60,7 @@ jobs:
         run: |
           docker exec -d kali bash -c "vncserver :1 -geometry 1366x768 -depth 24 -localhost yes > /root/vnc.log 2>&1"
           sleep 5
-          docker exec kali bash -c "ss -ltn | grep 5901 || (cat /root/vnc.log; exit 1)"
+          docker exec kali bash -c "(echo > /dev/tcp/127.0.0.1/5901) 2>/dev/null || (cat /root/vnc.log; exit 1)"
           echo "VNC server listening on localhost:5901."
 
       - name: Start noVNC web client
